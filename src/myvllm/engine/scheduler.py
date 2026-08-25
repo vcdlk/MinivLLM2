@@ -9,10 +9,18 @@ class Scheduler:
         self.block_manager = BlockManager(max_cached_blocks, block_size)
         self.max_num_batched_tokens = max_num_batched_tokens
         self.max_num_sequences = max_num_sequences
+
+        # chunk prefill
+        self.max_num_chunk_tokens = 12
+
+        # chunk prefill 
+        self.long_prefill_token_threshold = 16
+
         # sequence queue
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
         self.eos = eos
+
 
 
     def is_finished(self):
@@ -35,6 +43,17 @@ class Scheduler:
     def schedule(self) -> tuple[list[Sequence], bool]:
         scheduled_sequences = []
         current_scheduled_tokens = 0
+        current_token_budget = self.max_num_batched_tokens
+        while self.waiting and len(scheduled_sequences) < self.max_num_sequences:
+            seq = self.waiting[0]
+            seq_schedule_num = min(self.long_prefill_token_threshold, current_token_budget)
+
+            
+
+
+            
+
+
         # An empty schedule is only legitimate when this call freed blocks by
         # preempting, so the next call can make progress. See the guard below.
         preempted = False

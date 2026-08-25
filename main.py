@@ -50,6 +50,7 @@ def main():
     # max_model_length is the max total length including prompt
     # both should be set in SamplingParams and help to determine when to stop generation
     sampling_params = SamplingParams(temperature=0.6, max_tokens=256, max_model_length=128)
+    comm_prompt = "both should be set in SamplingParams and help to determine when to stop generation"
     prompts = [
         "introduce yourself",# * 15,
         "list all prime numbers within 100",# * 15,
@@ -57,7 +58,7 @@ def main():
     ] #* 30
     prompts = [
         tokenizer.apply_chat_template(
-            [{"role": "user", "content": prompt}],
+            [{"role": "user", "content": comm_prompt + prompt}],
             tokenize=False,
             add_generation_prompt=True,
         )
@@ -65,10 +66,19 @@ def main():
     ]
     outputs = llm.generate(prompts, sampling_params)
 
+    outputs2 = llm.generate(prompts, sampling_params)
+
+
     # outputs is a dict with 'text' and 'token_ids' keys
     generated_texts = outputs['text']
 
     for prompt, output in zip(prompts, generated_texts):
+        print("\n")
+        print(f"Prompt: {prompt}")
+        print(f"Completion: {output}")
+
+    generated_texts2 = outputs2['text']
+    for prompt, output in zip(prompts, generated_texts2):
         print("\n")
         print(f"Prompt: {prompt}")
         print(f"Completion: {output}")

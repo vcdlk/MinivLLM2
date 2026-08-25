@@ -31,6 +31,12 @@ class Sequence:
         self.num_cached_tokens = 0
         # block_table
         self.block_table = []
+
+        # computed token num has kv cache
+        self.num_computed_num = 0
+
+        self.scheduler_num = 0
+
         # sampling_params' related things
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
