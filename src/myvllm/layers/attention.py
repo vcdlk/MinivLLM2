@@ -4,6 +4,47 @@ from myvllm.utils import get_context
 import torch
 import torch.nn as nn
 
+# flash-attn is the preferred kernel for paged prefill: `flash_attn_varlen_func`
+# takes a `block_table`, and its causal mask is bottom-right aligned when
+# seqlen_q != seqlen_k -- exactly the semantics a prefill chunk needs, with no
+# manual position bookkeeping.
+#
+# It is optional rather than required because it does not cover this project's
+# whole target hardware: flash-attn needs sm80+ (Ampere) and fp16/bf16, so a V100
+# (sm70) or an fp32 run has to fall back to the Triton kernel above. Import
+# failures are tolerated for the same reason.
+try:
+    from flash_attn import flash_attn_varlen_func as _flash_attn_varlen_func
+    _HAS_FLASH_ATTN = True
+except ImportError:
+    _flash_attn_varlen_func = None
+    _HAS_FLASH_ATTN = False
+
+# Dtypes flash-attn kernels accept.
+_FLASH_ATTN_DTYPES = (torch.float16, torch.bfloat16)
+
+# flash-attn's paged KV path requires the page size to be a multiple of 256.
+# block_size is a config knob here, so a run with block_size=64 must fall back to
+# Triton rather than hand flash-attn a layout it will misread.
+_FLASH_ATTN_PAGE_MULTIPLE = 256
+
+
+def _can_use_flash_attn(dtype: torch.dtype, device: torch.device, block_size: int) -> bool:
+    """Whether the flash-attn paged prefill path is usable for this configuration.
+
+    Checked per call rather than once at import: dtype and block_size come from the
+    model config, so the answer differs between an fp16/block_size=256 A100 run and
+    an fp32 V100 run.
+    """
+    if not _HAS_FLASH_ATTN or dtype not in _FLASH_ATTN_DTYPES:
+        return False
+    if device.type != 'cuda':
+        return False
+    if block_size % _FLASH_ATTN_PAGE_MULTIPLE != 0:
+        return False
+    major, _ = torch.cuda.get_device_capability(device)
+    return major >= 8
+
 @triton.jit
 def store_kvcache_kernel(
     key_ptr, # pointer to what we want to store
@@ -281,6 +322,191 @@ def flash_attention_prefill(
 
 
 @triton.jit
+def flash_attention_paged_prefill_kernel(
+    Q, O,
+    k_cache_ptr,
+    v_cache_ptr,
+    cu_seqlens_q_ptr,
+    seqlens_k_ptr,
+    block_tables_ptr,
+    scale,
+    num_heads: tl.constexpr,
+    num_kv_heads: tl.constexpr,
+    head_dim: tl.constexpr,
+    block_size: tl.constexpr,
+    max_num_blocks: tl.constexpr,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    """Prefill attention where Q is a chunk but K/V come from the paged cache.
+
+    This is the kernel that makes chunked prefill possible. The existing
+    `flash_attention_varlen_kernel` indexes K/V with `cu_seqlens_q`, so it can only
+    attend over the tokens passed into the same forward call -- fine for one-shot
+    prefill, wrong the moment a prompt is split, because chunk N must also see the
+    keys of chunks 0..N-1.
+
+    Here the two ranges are decoupled:
+      - Q is `seqlen_q` tokens starting at query offset `cu_seqlens_q[seq]`
+      - K/V are `seqlen_k` tokens gathered from the cache via the block table,
+        where seqlen_k = (already computed tokens) + seqlen_q
+
+    Causality is expressed in absolute positions. A query at chunk-local row `m`
+    sits at absolute position `q_start + m` where `q_start = seqlen_k - seqlen_q`,
+    which is the same bottom-right aligned mask flash-attn applies when
+    seqlen_q != seqlen_k.
+
+    Structurally this is `flash_attention_varlen_kernel`'s Q tiling combined with
+    `paged_attention_decode_kernel`'s per-token block-table gather.
+    """
+    start_m = tl.program_id(0)
+    off_h = tl.program_id(1)
+    seq_idx = tl.program_id(2)
+
+    kv_head_idx = off_h // (num_heads // num_kv_heads)
+
+    # Query range for this sequence: only the tokens computed this step.
+    q_start = tl.load(cu_seqlens_q_ptr + seq_idx)
+    q_end = tl.load(cu_seqlens_q_ptr + seq_idx + 1)
+    seqlen_q = q_end - q_start
+
+    # Key range: everything in the cache for this sequence, including this chunk.
+    seqlen_k = tl.load(seqlens_k_ptr + seq_idx)
+
+    if start_m * BLOCK_M >= seqlen_q:
+        return
+
+    # Absolute position of the first query row of this sequence. Non-zero exactly
+    # when earlier chunks were already computed.
+    q_pos_offset = seqlen_k - seqlen_q
+
+    offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_d = tl.arange(0, head_dim)
+
+    mask_m = offs_m < seqlen_q
+    q_ptrs = Q + (q_start + offs_m[:, None]) * num_heads * head_dim + off_h * head_dim + offs_d[None, :]
+    q = tl.load(q_ptrs, mask=mask_m[:, None], other=0.0)
+
+    l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
+    m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - 1e10
+    acc = tl.zeros([BLOCK_M, head_dim], dtype=tl.float32)
+
+    # Absolute positions of this query tile, used for the causal mask.
+    q_abs = q_pos_offset + offs_m
+
+    num_kv_blocks = tl.cdiv(seqlen_k, BLOCK_N)
+    for block_n in range(num_kv_blocks):
+        offs_n = block_n * BLOCK_N + tl.arange(0, BLOCK_N)
+
+        # Resolve every key token through the block table independently, so a tile
+        # may straddle several (non-adjacent) physical blocks.
+        logical_block = offs_n // block_size
+        offs_in_block = offs_n % block_size
+        in_range = (offs_n < seqlen_k) & (logical_block < max_num_blocks)
+        physical_block = tl.load(
+            block_tables_ptr + seq_idx * max_num_blocks + logical_block,
+            mask=in_range, other=-1)
+        valid = in_range & (physical_block != -1)
+        # Masked lanes still take part in address arithmetic; park them on block 0
+        # so every computed offset stays inside the cache.
+        physical_block = tl.where(valid, physical_block, 0).to(tl.int64)
+
+        kv_offset = (physical_block * (block_size * num_kv_heads * head_dim)
+                     + offs_in_block * (num_kv_heads * head_dim)
+                     + kv_head_idx * head_dim)
+
+        # K as (head_dim, BLOCK_N) for the dot product.
+        k = tl.load(k_cache_ptr + kv_offset[None, :] + offs_d[:, None],
+                    mask=valid[None, :], other=0.0)
+
+        qk = tl.dot(q, k.to(q.dtype)) * scale
+
+        # Causal in absolute positions, plus the validity mask.
+        causal = q_abs[:, None] >= offs_n[None, :]
+        qk = tl.where(causal & valid[None, :], qk, -1e10)
+
+        m_ij = tl.max(qk, axis=1)
+        m_i_new = tl.maximum(m_i, m_ij)
+        alpha = tl.exp(m_i - m_i_new)
+        p = tl.exp(qk - m_i_new[:, None])
+
+        acc = acc * alpha[:, None]
+
+        v = tl.load(v_cache_ptr + kv_offset[:, None] + offs_d[None, :],
+                    mask=valid[:, None], other=0.0)
+        acc = acc + tl.dot(p.to(v.dtype), v)
+
+        l_i = l_i * alpha + tl.sum(p, axis=1)
+        m_i = m_i_new
+
+    # A fully masked row (possible only if seqlen_k were 0) would divide by zero.
+    l_i = tl.where(l_i == 0.0, 1.0, l_i)
+    acc = acc / l_i[:, None]
+
+    o_ptrs = O + (q_start + offs_m[:, None]) * num_heads * head_dim + off_h * head_dim + offs_d[None, :]
+    tl.store(o_ptrs, acc.to(O.dtype.element_ty), mask=mask_m[:, None])
+
+
+def flash_attention_prefill_paged(
+    q: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    seqlens_k: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_seqlen_q: int,
+    scale: float,
+    num_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    block_size: int,
+) -> torch.Tensor:
+    """Triton paged prefill: Q is a chunk, K/V are read from the paged cache.
+
+    Fallback path for chunked prefill when flash-attn is unavailable (sm < 80) or
+    the model runs in a dtype flash-attn rejects (e.g. fp32). Numerically
+    equivalent to the flash-attn path, just slower.
+
+    Args:
+        q: (total_q_tokens, num_heads, head_dim) -- this chunk only
+        k_cache / v_cache: (num_blocks, block_size, num_kv_heads, head_dim)
+        cu_seqlens_q: (num_seqs + 1,) query offsets for this chunk
+        seqlens_k: (num_seqs,) total cached length per sequence, including this chunk
+        block_tables: (num_seqs, max_num_blocks)
+    """
+    q = q.contiguous()
+    output = torch.empty_like(q)
+
+    if head_dim <= 64:
+        BLOCK_M = BLOCK_N = 64
+    elif head_dim <= 128:
+        BLOCK_M = BLOCK_N = 32
+    else:
+        BLOCK_M = BLOCK_N = 16
+
+    num_seqs = cu_seqlens_q.shape[0] - 1
+    max_num_blocks = block_tables.shape[1]
+
+    grid = (triton.cdiv(max_seqlen_q, BLOCK_M), num_heads, num_seqs)
+    flash_attention_paged_prefill_kernel[grid](
+        q, output,
+        k_cache, v_cache,
+        cu_seqlens_q,
+        seqlens_k,
+        block_tables,
+        scale,
+        num_heads=num_heads,
+        num_kv_heads=num_kv_heads,
+        head_dim=head_dim,
+        block_size=block_size,
+        max_num_blocks=max_num_blocks,
+        BLOCK_M=BLOCK_M,
+        BLOCK_N=BLOCK_N,
+    )
+    return output
+
+
+@triton.jit
 def paged_attention_decode_kernel(
     output_ptr,
     query_ptr,
@@ -491,14 +717,50 @@ class Attention(nn.Module):
         scale = self.scale / (self.head_dim ** 0.5)
 
         if context.is_prefill:
-            # Prefill: use flash attention
-            # Varlen mode: (total_tokens, num_heads, head_dim)
             cu_seqlens = context.cu_seqlens_q
             if cu_seqlens is None:
                 raise ValueError("cu_seqlens_q must be provided for varlen attention")
-            
-            o = flash_attention_prefill(q, k, v, cu_seqlens, scale, 
-                                        self.num_heads, self.num_kv_heads, self.head_dim)
+
+            if context.is_chunked_prefill:
+                # At least one sequence carries KV from an earlier chunk, so the K/V
+                # passed into this call are only a slice of what must be attended
+                # over. Read the full history out of the paged cache instead.
+                # store_kvcache above already wrote this chunk's K/V there, so the
+                # cache is the single complete source.
+                if _can_use_flash_attn(q.dtype, q.device, self.block_size):
+                    o = _flash_attn_varlen_func(
+                        q=q,
+                        k=k_cache,
+                        v=v_cache,
+                        cu_seqlens_q=context.cu_seqlens_q,
+                        cu_seqlens_k=context.cu_seqlens_k,
+                        max_seqlen_q=context.max_seqlen_q,
+                        max_seqlen_k=context.max_seqlen_k,
+                        softmax_scale=scale,
+                        # Bottom-right aligned when seqlen_q != seqlen_k, which is
+                        # precisely "this chunk sees all previous tokens plus its own
+                        # causal prefix".
+                        causal=True,
+                        block_table=context.block_tables,
+                    )
+                else:
+                    o = flash_attention_prefill_paged(
+                        q, k_cache, v_cache,
+                        cu_seqlens_q=context.cu_seqlens_q,
+                        seqlens_k=context.context_lens,
+                        block_tables=context.block_tables,
+                        max_seqlen_q=context.max_seqlen_q,
+                        scale=scale,
+                        num_heads=self.num_heads,
+                        num_kv_heads=self.num_kv_heads,
+                        head_dim=self.head_dim,
+                        block_size=self.block_size,
+                    )
+            else:
+                # Whole prompts in one pass: K/V in this call are already complete,
+                # so the cheaper non-paged kernel is exact.
+                o = flash_attention_prefill(q, k, v, cu_seqlens, scale,
+                                            self.num_heads, self.num_kv_heads, self.head_dim)
             # Output: (total_tokens, num_heads, head_dim) -> (total_tokens, num_heads * head_dim)
             return o.reshape(o.shape[0], self.num_heads * self.head_dim)
         else:

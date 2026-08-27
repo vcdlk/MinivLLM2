@@ -212,3 +212,78 @@ def load_weights_from_checkpoint(model: nn.Module, model_name_or_path: str):
 
     print(f"{'='*80}")
     return loaded_params
+
+
+def main():
+    """Debug entrypoint: inspect HF checkpoint tensors without loading a model."""
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description="Inspect Hugging Face safetensors weights used by the loader."
+    )
+    parser.add_argument(
+        "model_name_or_path",
+        nargs="?",
+        default="Qwen/Qwen3-0.6B",
+        help="Local checkpoint directory or Hugging Face repo id.",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=40,
+        help="Maximum number of tensor entries to print. Use 0 to print all.",
+    )
+    args = parser.parse_args()
+
+    from huggingface_hub import snapshot_download
+
+    checkpoint_path = None
+    model_name_or_path = args.model_name_or_path
+    if model_name_or_path.startswith("~"):
+        checkpoint_path = os.path.expanduser(model_name_or_path)
+    elif os.path.isdir(model_name_or_path):
+        checkpoint_path = model_name_or_path
+
+    if checkpoint_path is None or not os.path.exists(checkpoint_path):
+        checkpoint_path = snapshot_download(
+            repo_id=model_name_or_path,
+            allow_patterns=["*.safetensors", "*.json"],
+            ignore_patterns=["*.msgpack", "*.h5", "*.bin"],
+        )
+
+    safetensor_files = [
+        f for f in os.listdir(checkpoint_path) if f.endswith(".safetensors")
+    ]
+    if not safetensor_files:
+        raise ValueError(f"No .safetensors files found in {checkpoint_path}")
+
+    hf_weights = {}
+    for file in sorted(safetensor_files):
+        file_path = os.path.join(checkpoint_path, file)
+        with safe_open(file_path, framework="pt", device="cpu") as f:
+            for weight_name in f.keys():
+                hf_weights[weight_name] = f.get_tensor(weight_name)
+
+    # Same point as load_weights_from_checkpoint() before model-specific mapping.
+    loaded_params = set()
+
+    print(f"Checkpoint path: {checkpoint_path}")
+    print(f"Safetensors files: {len(safetensor_files)}")
+    print(f"HF weight tensors: {len(hf_weights)}")
+    print(f"loaded_params initialized: {loaded_params}")
+    print("=" * 80)
+
+    items = sorted(hf_weights.items())
+    if args.limit > 0:
+        items = items[: args.limit]
+
+    for name, tensor in items:
+        print(f"{name}: shape={tuple(tensor.shape)}, dtype={tensor.dtype}")
+
+    remaining = len(hf_weights) - len(items)
+    if remaining > 0:
+        print(f"... and {remaining} more tensors. Re-run with --limit 0 to print all.")
+
+
+if __name__ == "__main__":
+    main()

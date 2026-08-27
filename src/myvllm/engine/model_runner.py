@@ -186,10 +186,18 @@ class ModelRunner:
     def warmup_model(self):
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
-        max_tokens = self.config['max_num_batch_tokens']
+        max_tokens = self.config['max_num_batched_tokens']
         max_model_length = self.config['max_model_length']
-        batch_size = max_tokens // max_model_length
+        batch_size = max(1, max_tokens // max_model_length)
         seqs = [Sequence(token_ids=[0]*max_model_length, block_size=self.config['block_size']) for _ in range(batch_size)]
+        # prepare_prefill reads num_scheduled_tokens, which the scheduler normally
+        # sets. Warmup builds sequences directly, so it has to schedule them itself:
+        # the whole prompt in one chunk, matching the heaviest real prefill step.
+        for seq in seqs:
+            seq.num_scheduled_tokens = len(seq)
+            # Warmup never touches the block manager, so hand out a synthetic block
+            # table; slot_mapping only needs somewhere valid to write.
+            seq.block_table = list(range(seq.num_blocks))
         self.run(seqs, is_prefill=True)
         torch.cuda.empty_cache()
 
@@ -254,7 +262,7 @@ class ModelRunner:
 
     # given seqs
     # prepare the data needed for a prefill forward pass
-    # taking prefix cache into consideration: 
+    # taking prefix cache and chunked prefill into consideration:
     # input_ids, positions, cu_seqlens_q/k, slot_mapping (where to write new KV values), block_tables (where to read KV values)
     # cu_seqlens_q = [0, 3, 5, 9]
     #               │  │  │  │
@@ -262,10 +270,16 @@ class ModelRunner:
     #               │  │  └──── end of seq2 (position 5)
     #               │  └─────── end of seq1 (position 3)
     #               └────────── start (position 0)
+    #
+    # Under chunked prefill cu_seqlens_q covers only this step's tokens while
+    # cu_seqlens_k covers everything resident in the cache, so the two diverge and
+    # attention has to read K/V through block_tables.
     def prepare_prefill(self, seqs: list[Sequence]) -> torch.Tensor:
-        # length: sum of all input_ids after prefix cache
+        # length: sum of tokens scheduled this step
         input_ids = []
-        # length: sum of all input_ids after prefix cache
+        # absolute position of each scheduled token
+        positions = []
+        # length: sum of tokens scheduled this step
         slot_mappings = []
         # length: num_seqs
         seqlens_q = []
@@ -277,27 +291,49 @@ class ModelRunner:
         cu_seqlens_k = [0]
         # block_tables: num_seqs x num_blocks (padded)
         block_tables = []
+        # rows of the hidden state that should be projected to logits
+        logits_indices = []
+        # True if any sequence brings KV from an earlier chunk
+        is_chunked = False
+
         for seq in seqs:
-            token_ids = seq.token_ids
-            num_cached_tokens = seq.num_cached_tokens
-            input_ids.extend(token_ids[num_cached_tokens:])
-            seqlens_q.append(len(token_ids) - num_cached_tokens)
-            seqlens_k.append(len(token_ids))
-            cu_seqlens_q.append(cu_seqlens_q[-1] + seqlens_q[-1])
-            cu_seqlens_k.append(cu_seqlens_k[-1] + seqlens_k[-1])
-            if seq.block_table:
-                for i, block_id in enumerate(seq.block_table[seq.num_cached_blocks:]):
-                    if seq.num_cached_blocks + i != seq.num_blocks - 1:
-                        slot_mappings.extend(list(range(block_id * self.block_size, (block_id+1) * self.block_size)))
-                    else:
-                        slot_mappings.extend(list(range(block_id * self.block_size, block_id * self.block_size + seq.last_block_num_tokens)))
-        if cu_seqlens_q[-1] < cu_seqlens_k[-1]:
-            # pad block_tables
-            all_block_tables = [seq.block_table for seq in seqs]
-            max_num_blocks = max(len(bt) for bt in all_block_tables)
-            for i, seq in enumerate(seqs):
-                block_table = seq.block_table + [-1]*(max_num_blocks - len(seq.block_table))
-                block_tables.append(block_table)
+            # Token window for this step: [start, end). num_computed_tokens covers
+            # both prefix-cache hits and chunks already computed.
+            start = seq.num_computed_tokens
+            num_scheduled = seq.num_scheduled_tokens if seq.num_scheduled_tokens else len(seq) - start
+            end = start + num_scheduled
+
+            input_ids.extend(seq.token_ids[start:end])
+            # Absolute positions, so RoPE stays correct across chunk boundaries.
+            positions.extend(range(start, end))
+
+            seqlens_q.append(num_scheduled)
+            # Keys available to this chunk: everything computed so far plus itself.
+            seqlens_k.append(end)
+            cu_seqlens_q.append(cu_seqlens_q[-1] + num_scheduled)
+            cu_seqlens_k.append(cu_seqlens_k[-1] + end)
+
+            if start > 0:
+                is_chunked = True
+
+            # Only the chunk that consumes the tail of the sequence yields a token.
+            if end >= len(seq):
+                logits_indices.append(cu_seqlens_q[-1] - 1)
+
+            # Slot mapping addresses exactly the scheduled tokens: slot i of the
+            # cache for absolute token position p is
+            # block_table[p // block_size] * block_size + p % block_size.
+            for pos in range(start, end):
+                block_id = seq.block_table[pos // self.block_size]
+                slot_mappings.append(block_id * self.block_size + pos % self.block_size)
+
+        # Paged attention needs block tables whenever K/V must be gathered from the
+        # cache, i.e. when any sequence carries earlier KV.
+        if is_chunked or cu_seqlens_q[-1] < cu_seqlens_k[-1]:
+            max_num_blocks = max(len(seq.block_table) for seq in seqs)
+            for seq in seqs:
+                block_tables.append(seq.block_table + [-1] * (max_num_blocks - len(seq.block_table)))
+
         input_ids = torch.tensor(input_ids, dtype=torch.long, pin_memory=True).cuda(non_blocking=True)
         slot_mapping_tensor = torch.tensor(slot_mappings, dtype=torch.long, pin_memory=True).cuda(non_blocking=True)
 
@@ -308,8 +344,13 @@ class ModelRunner:
             max_seqlen_q=max(seqlens_q),
             max_seqlen_k=max(seqlens_k),
             slot_mapping=slot_mapping_tensor,
-            context_lens=None,
+            # Doubles as seqlens_k for the Triton paged prefill kernel, which needs
+            # the per-sequence cached length rather than the cumulative form.
+            context_lens=torch.tensor(seqlens_k, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True),
             block_tables=torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True) if block_tables else None,
+            positions=torch.tensor(positions, dtype=torch.long, pin_memory=True).cuda(non_blocking=True),
+            logits_indices=torch.tensor(logits_indices, dtype=torch.long, pin_memory=True).cuda(non_blocking=True) if logits_indices else None,
+            is_chunked_prefill=is_chunked,
         )
         return input_ids
 
@@ -330,6 +371,7 @@ class ModelRunner:
             block_table = seq.block_table + [-1]*(max_num_blocks - len(seq.block_table))
             block_tables.append(block_table)
         input_ids = torch.tensor(input_ids, dtype=torch.long, pin_memory=True).cuda(non_blocking=True)
+        context_lens_tensor = torch.tensor(context_lens, dtype=torch.long, pin_memory=True).cuda(non_blocking=True)
         set_context(
             is_prefill=False,
             cu_seqlens_q=None,
@@ -337,14 +379,20 @@ class ModelRunner:
             max_seqlen_q=0,
             max_seqlen_k=0,
             slot_mapping=torch.tensor(slot_mappings, dtype=torch.long, pin_memory=True).cuda(non_blocking=True),
-            context_lens=torch.tensor(context_lens, dtype=torch.long, pin_memory=True).cuda(non_blocking=True),
+            context_lens=context_lens_tensor,
             block_tables=torch.tensor(block_tables, dtype=torch.int32, pin_memory=True).cuda(non_blocking=True) if block_tables else None,
+            # The token being decoded sits at index len(seq) - 1. Computed here rather
+            # than inside every decoder layer, matching the prefill path.
+            positions=context_lens_tensor - 1,
         )
         return input_ids    
 
     # prepare the temperature
+    # Only sequences that actually sample this step contribute a temperature, so the
+    # tensor lines up with the rows the LM head kept via logits_indices.
     def prepare_sample(self, seqs: list[Sequence]) -> None:
-        return torch.tensor([seq.temperature for seq in seqs], dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
+        temperatures = [seq.temperature for seq in seqs if seq.needs_sampling]
+        return torch.tensor(temperatures, dtype=torch.float32, pin_memory=True).cuda(non_blocking=True)
 
     # when prefilling, directly compute model forward + logits
     # when decoding, use cuda graph execution to speed up
@@ -362,7 +410,8 @@ class ModelRunner:
             context = get_context()
 
             # finds smallest captured graph that fits the batch size
-            graph = self.graphs[next(bs_ for bs_ in self.graphs.keys() if bs_ >= bs)]
+            graph_bs = min(bs_ for bs_ in self.graphs if bs_ >= bs)
+            graph = self.graphs[graph_bs]
             vars = self.graph_vars
             # copy input data into graph variables
             vars['input_ids'][:bs].copy_(input_ids)
@@ -370,6 +419,10 @@ class ModelRunner:
             vars['slot_mapping'][:bs].copy_(context.slot_mapping)
             vars["context_lens"].zero_()
             vars['context_lens'][:bs].copy_(context.context_lens)
+            # Positions must be refreshed too, since the captured graph reads this
+            # exact buffer rather than recomputing from context_lens.
+            vars["positions"].zero_()
+            vars['positions'][:bs].copy_(context.positions)
             vars["block_tables"][:bs, :context.block_tables.size(1)] = context.block_tables
             # replay the graph
             graph.replay()
@@ -392,7 +445,11 @@ class ModelRunner:
         # only sample when rank == 0
         token_ids = None
         if self.rank == 0:
-            token_ids = self.sampler(logits, self.prepare_sample(seqs))
+            temperatures = self.prepare_sample(seqs)
+            # A step made up entirely of intermediate prefill chunks samples nothing:
+            # KV was computed, no sequence reached the end of its prompt.
+            if temperatures.numel() > 0:
+                token_ids = self.sampler(logits, temperatures)
         reset_context()
         return token_ids
 
@@ -404,7 +461,7 @@ class ModelRunner:
     # (later use graph.replay() to run the captured graph)
     @torch.inference_mode()
     def capture_cudagraph(self) -> None:
-        max_bs = self.config['max_num_seqs']
+        max_bs = self.config['max_num_sequences']
         max_len = self.config['max_model_length']
         max_num_blocks = math.ceil(max_len / self.block_size)
         # for decoding, input is always of shape (batch_size, 1)
@@ -414,10 +471,15 @@ class ModelRunner:
         slot_mapping = torch.zeros(max_bs, dtype=torch.long, device=f'cuda:{self.rank}')
         # how many tokens each sequence has processed
         context_lens = torch.zeros(max_bs, dtype=torch.long, device=f'cuda:{self.rank}')
+        # Position of the token being decoded, i.e. context_lens - 1. This has to be a
+        # persistent buffer baked into the graph: the decoder layers now read positions
+        # off the context instead of deriving them, and a graph replay can only see
+        # tensors that existed at capture time.
+        positions = torch.zeros(max_bs, dtype=torch.long, device=f'cuda:{self.rank}')
         # where to read KV values in the cache
         block_tables = torch.zeros(max_bs, max_num_blocks, dtype=torch.int32, device=f'cuda:{self.rank}')
-        # output logits
-        outputs = torch.zeros(max_bs, self.config['vocab_size'], device=f'cuda:{self.rank}')
+        # self.model() returns hidden states; logits are computed after graph replay.
+        outputs = torch.zeros(max_bs, self.config['hidden_size'], device=f'cuda:{self.rank}')
 
         # graphs to be captured for different batch sizes
         batch_sizes = [1, 2, 4, 8] + list(range(16, max_bs + 1, 16))
@@ -435,13 +497,15 @@ class ModelRunner:
                 slot_mapping=slot_mapping[:batch_size],
                 context_lens=context_lens[:batch_size],
                 block_tables=block_tables[:batch_size],
+                positions=positions[:batch_size],
             )
             outputs[:batch_size] = self.model(input_ids[:batch_size])
 
             with torch.cuda.graph(graph, graph_pool):
                 outputs[:batch_size] = self.model(input_ids[:batch_size])
-                if graph_pool is None:
-                    graph_pool = graph.pool()
+            # The capture is finalized only after leaving the context manager.
+            if graph_pool is None:
+                graph_pool = graph.pool()
             # store the captured graph
             self.graphs[batch_size] = graph
 
@@ -453,6 +517,7 @@ class ModelRunner:
             input_ids=input_ids,
             slot_mapping=slot_mapping,
             context_lens=context_lens,
+            positions=positions,
             block_tables=block_tables,
             outputs=outputs,
         )

@@ -49,7 +49,9 @@ class LLMEngine:
             max_num_batched_tokens=config.get("max_num_batched_tokens", 1024),
             max_cached_blocks=config.get("max_cached_blocks", 1024),
             block_size=config.get("block_size", 256),
-            eos=config.get("eos", 50256)
+            eos=config.get("eos", 50256),
+            enable_chunked_prefill=config.get("enable_chunked_prefill", True),
+            long_prefill_token_threshold=config.get("long_prefill_token_threshold", 0),
         )
 
         atexit.register(self.exit)
@@ -70,16 +72,19 @@ class LLMEngine:
         num_processed_tokens = 0
         if not scheduled_sequences:
             return [], num_processed_tokens, is_prefill
+        # Token count has to be read before postprocess(), which resets
+        # num_scheduled_tokens as it folds each chunk into num_computed_tokens.
+        num_processed_tokens = sum(seq.num_scheduled_tokens for seq in scheduled_sequences)
         # run the model
         outputs = self.model_runner.call("run", scheduled_sequences, is_prefill)
-        # Move outputs to CPU and convert them to a list
+        # Move outputs to CPU and convert them to a list. A prefill step made up only
+        # of intermediate chunks samples nothing and returns None.
         if outputs is not None:
             outputs = outputs.cpu().tolist()
         # postprocess the outputs
         self.scheduler.postprocess(scheduled_sequences, outputs)
 
         outputs = [(seq.seq_id, seq.completion_token_ids) for seq in scheduled_sequences if seq.is_finished]
-        num_processed_tokens = sum(len(seq) for seq in scheduled_sequences) if is_prefill else len(scheduled_sequences)
 
         return outputs, num_processed_tokens, is_prefill
 
