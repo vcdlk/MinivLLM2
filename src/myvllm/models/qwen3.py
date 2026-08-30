@@ -210,8 +210,8 @@ class Qwen3DecoderLayer(nn.Module):
         positions = context.positions
         if positions is None:
             raise ValueError(
-                "context.positions is not set; ModelRunner.prepare_prefill/"
-                "prepare_decode must populate it before the forward pass."
+                "context.positions is not set; ModelRunner.prepare_inputs must "
+                "populate it before the forward pass."
             )
 
         x = self.self_attn(x, positions=positions)
