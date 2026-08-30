@@ -4,7 +4,7 @@ import time
 import torch.multiprocessing as mp
 
 from myvllm.engine.sequence import Sequence
-from myvllm.engine.scheduler import Scheduler
+from myvllm.engine.scheduler import Scheduler, SchedulerOutput
 from myvllm.engine.model_runner import ModelRunner
 from myvllm.sampling_parameters import SamplingParams
 from transformers import AutoTokenizer
@@ -49,7 +49,9 @@ class LLMEngine:
             max_num_batched_tokens=config.get("max_num_batched_tokens", 1024),
             max_cached_blocks=config.get("max_cached_blocks", 1024),
             block_size=config.get("block_size", 256),
-            eos=config.get("eos", 50256)
+            eos=config.get("eos", 50256),
+            enable_chunked_prefill=config.get("enable_chunked_prefill", True),
+            long_prefill_token_threshold=config.get("long_prefill_token_threshold", 0),
         )
 
         atexit.register(self.exit)
@@ -61,27 +63,31 @@ class LLMEngine:
         for process in self.processes:
             process.join()
 
-    # call scheduler to schedule the next batch
-    # return scheduled sequences and whether it is for prefilling
+    # call scheduler to build the next unified batch
     # call model_runner.run() to run the model
     # call postprocessor to process the outputs and update sequences and update block manager
-    def step(self) -> tuple[list[tuple[int, list[int]]], int, bool]:
-        scheduled_sequences, is_prefill = self.scheduler.schedule()
-        num_processed_tokens = 0
-        if not scheduled_sequences:
-            return [], num_processed_tokens, is_prefill
+    def step(self) -> tuple[list[tuple[int, list[int]]], SchedulerOutput]:
+        """Run one engine step.
+
+        Returns the sequences that finished, plus the batch that was executed so the
+        caller can report metrics. A step is neither "a prefill step" nor "a decode
+        step": SchedulerOutput carries how many of each kind of token it contained.
+        """
+        batch = self.scheduler.schedule()
+        if not batch:
+            return [], batch
         # run the model
-        outputs = self.model_runner.call("run", scheduled_sequences, is_prefill)
-        # Move outputs to CPU and convert them to a list
+        outputs = self.model_runner.call("run", batch)
+        # Move outputs to CPU and convert them to a list. A step made up only of
+        # intermediate prefill chunks samples nothing and returns None.
         if outputs is not None:
             outputs = outputs.cpu().tolist()
         # postprocess the outputs
-        self.scheduler.postprocess(scheduled_sequences, outputs)
+        self.scheduler.postprocess(batch, outputs)
 
-        outputs = [(seq.seq_id, seq.completion_token_ids) for seq in scheduled_sequences if seq.is_finished]
-        num_processed_tokens = sum(len(seq) for seq in scheduled_sequences) if is_prefill else len(scheduled_sequences)
+        finished = [(seq.seq_id, seq.completion_token_ids) for seq in batch.seqs if seq.is_finished]
 
-        return outputs, num_processed_tokens, is_prefill
+        return finished, batch
 
 
     # add prompt string to the waiting queue by first transforming it to Sequence object
@@ -98,13 +104,18 @@ class LLMEngine:
         generated_tokens = {}
         while not self.scheduler.is_finished():
             start_t = time.time()
-            outputs, num_processed_tokens, is_prefill = self.step()
+            outputs, batch = self.step()
             end_t = time.time()
             running_time = end_t - start_t + 1e-10
-            if is_prefill:
-                print(num_processed_tokens, 'number of processed tokens', num_processed_tokens/running_time, "tokens/sec during prefilling")
-            else:
-                print(num_processed_tokens, 'number of processed tokens', num_processed_tokens/running_time, "tokens/sec during decoding")
+            # One line per step reporting both kinds of token, because one step now
+            # legitimately contains both. Reporting only the dominant kind would hide
+            # exactly the overlap this design exists to create.
+            print(
+                f"{batch.total_num_tokens} tokens "
+                f"({batch.num_prefill_tokens} prefill + {batch.num_decode_tokens} decode) "
+                f"over {len(batch)} seqs, "
+                f"{batch.total_num_tokens / running_time:.1f} tokens/sec"
+            )
             generated_tokens.update({seq_id: tokens for seq_id, tokens in outputs})
 
         generated_tokens = [generated_tokens[seq_id] for seq_id in sorted(generated_tokens.keys())]

@@ -109,174 +109,188 @@ def store_kvcache(
 
 
 @triton.jit
-def flash_attention_varlen_kernel(
-    Q, K, V, O,
-    cu_seqlens_q_ptr,
+def unified_paged_attention_kernel(
+    Q, O,
+    k_cache_ptr,
+    v_cache_ptr,
+    query_start_loc_ptr,
+    seq_lens_ptr,
+    block_tables_ptr,
     scale,
     num_heads: tl.constexpr,
     num_kv_heads: tl.constexpr,
     head_dim: tl.constexpr,
+    block_size: tl.constexpr,
+    max_num_blocks: tl.constexpr,
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
 ):
-    """
-    Flash Attention kernel for variable-length sequences.
-    Each program processes one block of queries for one head in one sequence.
-    """
-    # Program IDs
-    start_m = tl.program_id(0) # block index
-    off_h = tl.program_id(1) # head index
-    seq_idx = tl.program_id(2) # sequence index
+    """Attention for a unified batch: varlen Q, K/V gathered from the paged cache.
 
-    # Determine which KV head to use (for GQA)
+    This is the one kernel the engine needs. Each sequence contributes an arbitrary
+    number of query tokens -- a 512-token prompt chunk, the tail of a prompt, or a
+    single decode token -- and they can all appear in the same launch.
+
+    The two ranges are decoupled, which is what a non-first chunk requires:
+      - Q is `query_len` tokens starting at query offset `query_start_loc[seq]`
+      - K/V are `seq_len` tokens gathered from the cache via the block table,
+        where seq_len = (already computed tokens) + query_len
+
+    Causality is expressed in absolute positions. A query at batch-local row `m`
+    sits at absolute position `q_pos_offset + m` where
+    `q_pos_offset = seq_len - query_len`, i.e. the bottom-right aligned mask, so a
+    chunk attends over all previously computed tokens plus its own causal prefix.
+    For a single-token row it degenerates to "attend over everything cached",
+    which is exactly decode.
+
+    Structurally this is a varlen Q tiling combined with
+    `paged_attention_decode_kernel`'s per-token block-table gather.
+    """
+    start_m = tl.program_id(0)
+    off_h = tl.program_id(1)
+    seq_idx = tl.program_id(2)
+
     kv_head_idx = off_h // (num_heads // num_kv_heads)
-    
-    # Load sequence boundaries
-    seq_start = tl.load(cu_seqlens_q_ptr + seq_idx)
-    seq_end = tl.load(cu_seqlens_q_ptr + seq_idx + 1)
-    seq_len = seq_end - seq_start
-    
-    # Early exit if this block is beyond sequence length
-    if start_m * BLOCK_M >= seq_len:
+
+    # Query range for this sequence: only the tokens computed this step.
+    q_start = tl.load(query_start_loc_ptr + seq_idx)
+    q_end = tl.load(query_start_loc_ptr + seq_idx + 1)
+    seqlen_q = q_end - q_start
+
+    # Key range: everything in the cache for this sequence, including this chunk.
+    seqlen_k = tl.load(seq_lens_ptr + seq_idx)
+
+    if start_m * BLOCK_M >= seqlen_q:
         return
-    
-    # Offset for this block of queries
+
+    # Absolute position of the first query row of this sequence. Non-zero exactly
+    # when earlier chunks were already computed.
+    q_pos_offset = seqlen_k - seqlen_q
+
     offs_m = start_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, head_dim)
-    
-    # Query pointers: Q has shape (total_tokens, num_heads, head_dim)
-    q_ptrs = Q + (seq_start + offs_m[:, None]) * num_heads * head_dim + off_h * head_dim + offs_d[None, :]
-    
-    # Load Q block - shape (BLOCK_M, head_dim)
-    mask_m = offs_m < seq_len
+
+    mask_m = offs_m < seqlen_q
+    q_ptrs = Q + (q_start + offs_m[:, None]) * num_heads * head_dim + off_h * head_dim + offs_d[None, :]
     q = tl.load(q_ptrs, mask=mask_m[:, None], other=0.0)
-    
-    # Initialize output accumulators
+
     l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
     m_i = tl.zeros([BLOCK_M], dtype=tl.float32) - 1e10
     acc = tl.zeros([BLOCK_M, head_dim], dtype=tl.float32)
-    
-    # Number of blocks to process
-    num_blocks = tl.cdiv(seq_len, BLOCK_N)
-    
-    # Loop over K, V blocks
-    for block_n in range(num_blocks):
-        start_n = block_n * BLOCK_N
-        offs_n = start_n + tl.arange(0, BLOCK_N)
-        
-        # Mask for valid positions
-        mask_n = offs_n < seq_len
-        
-        # K pointers: K has shape (total_tokens, num_kv_heads, head_dim)
-        k_ptrs = K + (seq_start + offs_n[None, :]) * num_kv_heads * head_dim + kv_head_idx * head_dim + offs_d[:, None]
-        
-        # Load K block - shape (head_dim, BLOCK_N)
-        k = tl.load(k_ptrs, mask=mask_n[None, :], other=0.0)
-        
-        # Compute QK^T - shape (BLOCK_M, BLOCK_N)
-        qk = tl.dot(q, k)
-        qk = qk * scale
-        
-        # Apply causal mask: only attend to positions <= current position
-        mask_causal = (offs_m[:, None] + seq_start) >= (offs_n[None, :] + seq_start)
-        qk = tl.where(mask_causal & mask_n[None, :], qk, -1e10)
-        
-        # Online softmax update
+
+    # Absolute positions of this query tile, used for the causal mask.
+    q_abs = q_pos_offset + offs_m
+
+    num_kv_blocks = tl.cdiv(seqlen_k, BLOCK_N)
+    for block_n in range(num_kv_blocks):
+        offs_n = block_n * BLOCK_N + tl.arange(0, BLOCK_N)
+
+        # Resolve every key token through the block table independently, so a tile
+        # may straddle several (non-adjacent) physical blocks.
+        logical_block = offs_n // block_size
+        offs_in_block = offs_n % block_size
+        in_range = (offs_n < seqlen_k) & (logical_block < max_num_blocks)
+        physical_block = tl.load(
+            block_tables_ptr + seq_idx * max_num_blocks + logical_block,
+            mask=in_range, other=-1)
+        valid = in_range & (physical_block != -1)
+        # Masked lanes still take part in address arithmetic; park them on block 0
+        # so every computed offset stays inside the cache.
+        physical_block = tl.where(valid, physical_block, 0).to(tl.int64)
+
+        kv_offset = (physical_block * (block_size * num_kv_heads * head_dim)
+                     + offs_in_block * (num_kv_heads * head_dim)
+                     + kv_head_idx * head_dim)
+
+        # K as (head_dim, BLOCK_N) for the dot product.
+        k = tl.load(k_cache_ptr + kv_offset[None, :] + offs_d[:, None],
+                    mask=valid[None, :], other=0.0)
+
+        qk = tl.dot(q, k.to(q.dtype)) * scale
+
+        # Causal in absolute positions, plus the validity mask.
+        causal = q_abs[:, None] >= offs_n[None, :]
+        qk = tl.where(causal & valid[None, :], qk, -1e10)
+
         m_ij = tl.max(qk, axis=1)
         m_i_new = tl.maximum(m_i, m_ij)
         alpha = tl.exp(m_i - m_i_new)
         p = tl.exp(qk - m_i_new[:, None])
-        
-        # Rescale previous accumulator
+
         acc = acc * alpha[:, None]
-        
-        # Load V block - shape (BLOCK_N, head_dim)
-        v_ptrs = V + (seq_start + offs_n[:, None]) * num_kv_heads * head_dim + kv_head_idx * head_dim + offs_d[None, :]
-        v = tl.load(v_ptrs, mask=mask_n[:, None], other=0.0)
-        
-        # Accumulate weighted values
+
+        v = tl.load(v_cache_ptr + kv_offset[:, None] + offs_d[None, :],
+                    mask=valid[:, None], other=0.0)
         acc = acc + tl.dot(p.to(v.dtype), v)
-        
-        # Update normalizer
+
         l_i = l_i * alpha + tl.sum(p, axis=1)
         m_i = m_i_new
-    
-    # Final normalization
+
+    # A fully masked row (possible only if seqlen_k were 0) would divide by zero.
+    l_i = tl.where(l_i == 0.0, 1.0, l_i)
     acc = acc / l_i[:, None]
-    
-    # Store output: O has shape (total_tokens, num_heads, head_dim)
-    o_ptrs = O + (seq_start + offs_m[:, None]) * num_heads * head_dim + off_h * head_dim + offs_d[None, :]
+
+    o_ptrs = O + (q_start + offs_m[:, None]) * num_heads * head_dim + off_h * head_dim + offs_d[None, :]
     tl.store(o_ptrs, acc.to(O.dtype.element_ty), mask=mask_m[:, None])
 
 
-def flash_attention_prefill(
+def unified_paged_attention(
     q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    cu_seqlens: torch.Tensor,
+    k_cache: torch.Tensor,
+    v_cache: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    seq_lens: torch.Tensor,
+    block_tables: torch.Tensor,
+    max_query_len: int,
     scale: float,
     num_heads: int,
     num_kv_heads: int,
     head_dim: int,
+    block_size: int,
 ) -> torch.Tensor:
-    """
-    Optimized Flash Attention for prefill phase with variable-length sequences.
-    
+    """Attention over a unified batch. Q is this step's tokens, K/V come from cache.
+
+    Handles any per-sequence query length, so prompt chunks and decode tokens can
+    share one launch. `Attention.forward` routes single-token-only batches to
+    `paged_attention_decode` instead, purely because a BLOCK_M-wide Q tile would
+    waste most of its lanes there -- not because this kernel would be wrong.
+
     Args:
-        q: (total_tokens, num_heads, head_dim)
-        k: (total_tokens, num_kv_heads, head_dim)
-        v: (total_tokens, num_kv_heads, head_dim)
-        cu_seqlens: cumulative sequence lengths
-        scale: attention scale factor
-    
-    Returns:
-        output: (total_tokens, num_heads, head_dim)
+        q: (total_num_tokens, num_heads, head_dim) -- this step only
+        k_cache / v_cache: (num_blocks, block_size, num_kv_heads, head_dim)
+        query_start_loc: (num_seqs + 1,) query offsets for this step
+        seq_lens: (num_seqs,) total cached length per sequence, including this step
+        block_tables: (num_seqs, max_num_blocks)
     """
-    # Make tensors contiguous
     q = q.contiguous()
-    k = k.contiguous()
-    v = v.contiguous()
-    
-    # Allocate output
     output = torch.empty_like(q)
-    
-    # Conservative block sizes to avoid OOM on shared memory
-    # Shared memory usage ~ BLOCK_M * BLOCK_N * 4 bytes (for float32 attention scores)
-    # + BLOCK_M * head_dim * 4 (for Q)
-    # + BLOCK_N * head_dim * 4 (for K, V)
-    # Want to keep total < 48KB for most GPUs
-    
+
     if head_dim <= 64:
-        BLOCK_M = 64
-        BLOCK_N = 64
+        BLOCK_M = BLOCK_N = 64
     elif head_dim <= 128:
-        BLOCK_M = 32
-        BLOCK_N = 32
+        BLOCK_M = BLOCK_N = 32
     else:
-        BLOCK_M = 16
-        BLOCK_N = 16
-    
-    # Number of sequences
-    num_seqs = cu_seqlens.shape[0] - 1
-    
-    # Find max sequence length to determine grid size
-    cu_seqlens_cpu = cu_seqlens.cpu()
-    max_seq_len = (cu_seqlens_cpu[1:] - cu_seqlens_cpu[:-1]).max().item()
-    
-    # Calculate grid dimensions - launch all kernels at once
-    grid = (triton.cdiv(max_seq_len, BLOCK_M), num_heads, num_seqs)
-    
-    flash_attention_varlen_kernel[grid](
-        q, k, v, output,
-        cu_seqlens,
+        BLOCK_M = BLOCK_N = 16
+
+    num_seqs = query_start_loc.shape[0] - 1
+    max_num_blocks = block_tables.shape[1]
+
+    grid = (triton.cdiv(max_query_len, BLOCK_M), num_heads, num_seqs)
+    unified_paged_attention_kernel[grid](
+        q, output,
+        k_cache, v_cache,
+        query_start_loc,
+        seq_lens,
+        block_tables,
         scale,
         num_heads=num_heads,
         num_kv_heads=num_kv_heads,
         head_dim=head_dim,
+        block_size=block_size,
+        max_num_blocks=max_num_blocks,
         BLOCK_M=BLOCK_M,
         BLOCK_N=BLOCK_N,
     )
-    
     return output
 
 
@@ -287,7 +301,7 @@ def paged_attention_decode_kernel(
     k_cache_ptr,
     v_cache_ptr,
     block_tables_ptr,
-    context_lens_ptr,
+    seq_lens_ptr,
     scale: tl.constexpr,
     num_heads: tl.constexpr,
     num_kv_heads: tl.constexpr,
@@ -297,8 +311,12 @@ def paged_attention_decode_kernel(
     BLOCK_N: tl.constexpr,
 ):
     """
-    Optimized paged attention kernel for decode phase.
+    Paged attention for a batch where every sequence has exactly one query token.
     Processes KV cache in chunks.
+
+    Correct for any single-query row, not just "decode": the query is treated as
+    sitting at position seq_len - 1 and attends over the whole cached range, which
+    is equally true of a one-token prompt chunk.
 
     The block table is gathered per token rather than per chunk, so a chunk may
     straddle any number of blocks and no relation between BLOCK_N and block_size
@@ -312,8 +330,8 @@ def paged_attention_decode_kernel(
     # Determine which KV head this query head uses (for GQA)
     kv_head_idx = head_idx // (num_heads // num_kv_heads)
     
-    # Load context length
-    context_len = tl.load(context_lens_ptr + batch_idx)
+    # Number of cached tokens for this sequence, including this step's token
+    context_len = tl.load(seq_lens_ptr + batch_idx)
     
     # Load query: (batch_size, num_heads, head_dim)
     offs_d = tl.arange(0, head_dim)
@@ -399,7 +417,7 @@ def paged_attention_decode(
     k_cache: torch.Tensor,
     v_cache: torch.Tensor,
     block_tables: torch.Tensor,
-    context_lens: torch.Tensor,
+    seq_lens: torch.Tensor,
     scale: float,
     num_heads: int,
     num_kv_heads: int,
@@ -407,14 +425,14 @@ def paged_attention_decode(
     block_size: int
 ) -> torch.Tensor:
     """
-    Compute attention in decode mode using paged KV cache.
+    Fast path for a batch where every sequence contributes exactly one query token.
     
     Args:
         query: (batch_size, num_heads, head_dim)
         k_cache: (num_blocks, block_size, num_kv_heads, head_dim)
         v_cache: (num_blocks, block_size, num_kv_heads, head_dim)
         block_tables: (batch_size, max_num_blocks)
-        context_lens: (batch_size,)
+        seq_lens: (batch_size,) cached length per sequence, including this token
         scale: attention scale factor
     
     Returns:
@@ -439,7 +457,7 @@ def paged_attention_decode(
         k_cache,
         v_cache,
         block_tables,
-        context_lens,
+        seq_lens,
         scale=scale,
         num_heads=num_heads,
         num_kv_heads=num_kv_heads,
@@ -490,32 +508,42 @@ class Attention(nn.Module):
 
         scale = self.scale / (self.head_dim ** 0.5)
 
-        if context.is_prefill:
-            # Prefill: use flash attention
-            # Varlen mode: (total_tokens, num_heads, head_dim)
-            cu_seqlens = context.cu_seqlens_q
-            if cu_seqlens is None:
-                raise ValueError("cu_seqlens_q must be provided for varlen attention")
-            
-            o = flash_attention_prefill(q, k, v, cu_seqlens, scale, 
-                                        self.num_heads, self.num_kv_heads, self.head_dim)
-            # Output: (total_tokens, num_heads, head_dim) -> (total_tokens, num_heads * head_dim)
-            return o.reshape(o.shape[0], self.num_heads * self.head_dim)
-        else:
+        # Both branches read K/V exclusively from the paged cache, which the
+        # store_kvcache above just brought up to date. That is what makes a single
+        # path correct for any mix of prompt chunks and decode tokens: the K/V handed
+        # to this call are only the current step's slice, never the full history.
+        if context.max_query_len == 1:
+            # Fast path for a batch where every sequence contributes one query token.
+            # Not a phase check -- it is a launch-shape check. One query per row lets
+            # a cheaper kernel (and CUDA graph capture) be used; a BLOCK_M-wide tile
+            # would waste most of its lanes here.
             o = paged_attention_decode(
-                q, 
-                k_cache, 
+                q,
+                k_cache,
                 v_cache,
                 context.block_tables,
-                context.context_lens,
+                context.seq_lens,
                 scale,
                 self.num_heads,
                 self.num_kv_heads,
                 self.head_dim,
                 self.block_size
             )
-            # o: (batch_size, num_heads, head_dim) -> (batch_size, num_heads * head_dim)
-            return o.reshape(o.shape[0], self.num_heads * self.head_dim)
+        else:
+            o = unified_paged_attention(
+                q, k_cache, v_cache,
+                query_start_loc=context.query_start_loc,
+                seq_lens=context.seq_lens,
+                block_tables=context.block_tables,
+                max_query_len=context.max_query_len,
+                scale=scale,
+                num_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                block_size=self.block_size,
+            )
+        # (num_tokens, num_heads, head_dim) -> (num_tokens, num_heads * head_dim)
+        return o.reshape(o.shape[0], self.num_heads * self.head_dim)
 
 
 if __name__ == "__main__":

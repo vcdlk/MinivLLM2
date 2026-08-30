@@ -2,8 +2,10 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 import torch.distributed as dist
+import os
+import tempfile
 
-from myvllm.utils import get_context
+from myvllm.utils import get_context, reset_context, set_context
 
 
 # vocabparallelembedding
@@ -65,15 +67,19 @@ class ParallelLMHead(VocabParallelEmbedding):
     def __init__(self, num_embeddings: int, embedding_dim: int):
         super().__init__(num_embeddings, embedding_dim)
 
-    # x: [batch_size, seq_len, hidden_size]
-    # weight: [vocab_size_per_partition, hidden_size]
+    # x: [num_tokens, hidden_size]
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         context = get_context()
-        if context.is_prefill:
-            # cu_seqlens_q = [0, 5, 8, 12]
-            # last_indices = [5, 8, 12] - 1 = [4, 7, 11]
-            last_token = context.cu_seqlens_q[1:] - 1  # exclude the first element which is 0
-            x = x[last_token].contiguous()
+        # Project only the rows that actually need a token sampled. Under a unified
+        # batch that is *not* every sequence's last row: a sequence whose prompt is
+        # only partially computed must produce no token at all, otherwise it would
+        # emit a prediction made from an incomplete prompt.
+        #
+        # ModelRunner supplies logits_indices for exactly the sequences that finish
+        # their scheduled window this step. None means "every row samples", which is
+        # the case for a pure decode batch replayed from a CUDA graph.
+        if context.logits_indices is not None:
+            x = x[context.logits_indices].contiguous()
 
         # logits: [batch_size, seq_len, vocab_size_per_partition]
         # F.linear automatically transpose the weight
@@ -91,3 +97,118 @@ class ParallelLMHead(VocabParallelEmbedding):
                 logits = logits[..., :self.num_embeddings]
 
         return logits
+
+
+if __name__ == "__main__":
+    """Small end-to-end example for the embedding and LM head layers.
+
+    Run on one process:
+        uv run python src/myvllm/layers/embedding_head.py
+
+    Run with two GPUs to see vocabulary sharding:
+        uv run torchrun --nproc_per_node=2 src/myvllm/layers/embedding_head.py
+    """
+    # These layers read the tensor-parallel rank and world size during
+    # construction, so even the single-process example needs a process group.
+    use_cuda = torch.cuda.is_available()
+    backend = "nccl" if use_cuda else "gloo"
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    device = torch.device(f"cuda:{local_rank}" if use_cuda else "cpu")
+    if use_cuda:
+        torch.cuda.set_device(device)
+
+    standalone_init_file = None
+    if not dist.is_initialized():
+        if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+            # torchrun supplies RANK, WORLD_SIZE, MASTER_ADDR and MASTER_PORT.
+            dist.init_process_group(backend=backend)
+        else:
+            # A file rendezvous avoids requiring a fixed TCP port for the
+            # ordinary one-process example.
+            fd, standalone_init_file = tempfile.mkstemp(
+                prefix="myvllm-embedding-head-",
+            )
+            os.close(fd)
+            dist.init_process_group(
+                backend=backend,
+                init_method=f"file://{standalone_init_file}",
+                rank=0,
+                world_size=1,
+            )
+
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+
+    # A tiny deterministic vocabulary makes every lookup easy to inspect.
+    # Token i owns row i in this full checkpoint-style weight matrix.
+    vocab_size = 8
+    hidden_size = 4
+    full_weight = torch.arange(
+        vocab_size * hidden_size,
+        dtype=torch.float32,
+        device=device,
+    ).reshape(vocab_size, hidden_size)
+
+    embedding = VocabParallelEmbedding(vocab_size, hidden_size).to(device)
+    embedding.weight_loader(embedding.weight, full_weight)
+
+    # Weight tying: input embedding and output LM head share one Parameter.
+    lm_head = ParallelLMHead(vocab_size, hidden_size).to(device)
+    lm_head.weight = embedding.weight
+
+    token_ids = torch.tensor([0, 3, 5, 7], dtype=torch.long, device=device)
+    hidden_states = embedding(token_ids)
+
+    shard_start = rank * embedding.num_embeddings_per_partition
+    shard_end = min(
+        shard_start + embedding.num_embeddings_per_partition,
+        vocab_size,
+    )
+    print(
+        f"[rank {rank}/{world_size}] local vocabulary: "
+        f"[{shard_start}, {shard_end}), weight shape={tuple(embedding.weight.shape)}"
+    )
+
+    if rank == 0:
+        print("\nInput token ids:")
+        print(token_ids.cpu())
+        print("\nEmbedding output (the selected rows of full_weight):")
+        print(hidden_states.cpu())
+
+    # No logits_indices: every input row represents a sequence that samples, so
+    # the LM head computes logits for every row. This is the pure decode shape.
+    reset_context()
+    decode_logits = lm_head(hidden_states)
+    if rank == 0:
+        expected_decode_logits = F.linear(hidden_states, full_weight)
+        print("\nDecode logits shape:", tuple(decode_logits.shape))
+        print("Decode matches full F.linear:", torch.allclose(
+            decode_logits,
+            expected_decode_logits,
+        ))
+        print("Predicted token ids:", decode_logits.argmax(dim=-1).cpu())
+
+    # Chunked shape: the flattened tensor represents two variable-length sequences,
+    # [0:2) and [2:4). Only the rows named by logits_indices are sent through the
+    # expensive vocabulary projection.
+    query_start_loc = torch.tensor([0, 2, 4], dtype=torch.int32, device=device)
+    logits_indices = query_start_loc[1:].long() - 1
+    set_context(query_start_loc=query_start_loc, logits_indices=logits_indices)
+    selected_logits = lm_head(hidden_states)
+    if rank == 0:
+        expected_selected_logits = F.linear(
+            hidden_states[logits_indices],
+            full_weight,
+        )
+        print("\nSequence boundaries:", query_start_loc.cpu())
+        print("Selected last-token indices:", logits_indices.cpu())
+        print("Selected logits shape:", tuple(selected_logits.shape))
+        print("Selected matches full F.linear:", torch.allclose(
+            selected_logits,
+            expected_selected_logits,
+        ))
+
+    reset_context()
+    dist.destroy_process_group()
+    if standalone_init_file is not None and os.path.exists(standalone_init_file):
+        os.unlink(standalone_init_file)
